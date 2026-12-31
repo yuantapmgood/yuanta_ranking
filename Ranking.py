@@ -23,6 +23,7 @@ PREVIOUS_FILE = BASE_DIR / "previous_report.csv"
 SCALE_FILE = BASE_DIR / "scale_report.csv"
 MANAGER_FILE = BASE_DIR / "manager_report.csv"
 HOLDINGS_FILE = BASE_DIR / "holdings_report.csv"
+PRO_INVESTOR_FILE = BASE_DIR / "professional_investor_report.csv"
 
 DEFAULT_CURRENT_PERIOD = "2026/1月-10月"
 # 建議部署到 Streamlit Cloud 時，將 ADMIN_PASSWORD 設定在 Secrets，避免密碼寫在程式碼內。
@@ -50,6 +51,7 @@ def init_state():
         "fund_scale_data": None,
         "fund_manager_data": None,
         "fund_holdings_data": None,
+        "professional_investor_data": None,
         "current_period": DEFAULT_CURRENT_PERIOD,
         "previous_period": "前期",
     }
@@ -63,6 +65,7 @@ def init_state():
         ("fund_scale_data", SCALE_FILE),
         ("fund_manager_data", MANAGER_FILE),
         ("fund_holdings_data", HOLDINGS_FILE),
+        ("professional_investor_data", PRO_INVESTOR_FILE),
     ]
     for state_key, path in cache_specs:
         if st.session_state[state_key] is None and path.exists():
@@ -458,6 +461,133 @@ def process_holdings_data(file_bytes):
     df = df.sort_values(["主基金名稱", "名次"], na_position="last")
     return df.reset_index(drop=True)
 
+
+@st.cache_data(show_spinner=False)
+def process_professional_investor_data(file_bytes):
+    """解析複委託報表，依最近三個有資料月份計算各券商專業機構投資人金額。"""
+    try:
+        sheets = pd.read_excel(io.BytesIO(file_bytes), sheet_name=None, header=None)
+    except Exception as exc:
+        raise ValueError(f"無法讀取 Excel 檔案：{exc}") from exc
+
+    if not sheets:
+        raise ValueError("Excel 檔案中沒有工作表。")
+
+    # 優先選擇名稱含「複委託」的工作表，避免混入期貨商或基富通統計。
+    selected_name = next((name for name in sheets if "複委託" in str(name)), None)
+    if selected_name is None:
+        for name, candidate in sheets.items():
+            text_blob = " ".join(candidate.fillna("").astype(str).values.flatten().tolist())
+            if "專業機構投資人" in text_blob and "券商代號" in text_blob:
+                selected_name = name
+                break
+    if selected_name is None:
+        raise ValueError("找不到「複委託」工作表，或工作表缺少專業機構投資人資料。")
+
+    raw = sheets[selected_name].copy()
+    header_idx = None
+    for idx in range(min(20, len(raw))):
+        row = [compact_text(v) for v in raw.iloc[idx].tolist()]
+        has_broker_fields = (
+            any("券商代號" in v for v in row)
+            and any("證券商名稱" in v for v in row)
+        )
+        has_month_field = any(
+            re.search(r"\d{2,4}年\d{1,2}月份", v) for v in row
+        )
+        if has_broker_fields and has_month_field:
+            header_idx = idx
+            break
+    if header_idx is None:
+        raise ValueError("複委託工作表中找不到「券商代號／證券商名稱／月份」欄位。")
+
+    headers = [clean_text(v) for v in raw.iloc[header_idx].tolist()]
+    data = raw.iloc[header_idx + 1:].copy()
+    data.columns = headers
+
+    def find_col(keyword):
+        return next((col for col in data.columns if keyword in compact_text(col)), None)
+
+    code_col = find_col("券商代號")
+    name_col = find_col("證券商名稱")
+
+    # 從欄名擷取年月，並按時間排序；不再使用「年度累計金額」欄。
+    month_meta = {}
+    for col in data.columns:
+        match = re.search(r"(\d{2,4})年(\d{1,2})月份", compact_text(col))
+        if match:
+            month_meta[col] = (int(match.group(1)), int(match.group(2)))
+    month_cols = sorted(month_meta, key=lambda col: month_meta[col])
+
+    if not code_col or not name_col or not month_cols:
+        raise ValueError("缺少必要欄位：券商代號、證券商名稱或月份金額欄位。")
+
+    records = []
+    active_code = ""
+    active_broker = ""
+    category_names = {"非專業投資人", "專業投資人", "高資產客戶", "專業機構投資人"}
+    # 以各券商主資料列判斷月份是否已經有實際報表資料，
+    # 避免把尚未更新、整欄為 0 的未來月份納入近三個月。
+    market_month_totals = {col: 0.0 for col in month_cols}
+
+    for _, row in data.iterrows():
+        broker_cell = clean_text(row.get(name_col, ""))
+        code_cell = clean_text(row.get(code_col, ""))
+
+        # 總計列後方還有全體分類合計，必須清空上一家券商，避免誤歸戶。
+        if code_cell in {"合計", "總計"} or broker_cell in {"合計", "總計", "總金額"}:
+            active_code = ""
+            active_broker = ""
+            continue
+
+        # 券商主資料列：代號與名稱同時出現，後續分類列沿用該券商。
+        if code_cell and broker_cell and broker_cell not in category_names and not re.search(r"合計|總計", broker_cell):
+            active_code = code_cell
+            active_broker = broker_cell
+            for col in month_cols:
+                value = pd.to_numeric(pd.Series([row.get(col)]), errors="coerce").fillna(0).iloc[0]
+                market_month_totals[col] += float(value)
+            continue
+
+        # 僅提取「專業機構投資人」子列，逐月保留金額。
+        if broker_cell == "專業機構投資人" and active_broker:
+            month_values = {}
+            for col in month_cols:
+                value = pd.to_numeric(pd.Series([row.get(col)]), errors="coerce").fillna(0).iloc[0]
+                month_values[col] = float(value)
+            records.append({
+                "券商代號": active_code,
+                "券商": active_broker,
+                **month_values,
+            })
+
+    result = pd.DataFrame(records)
+    if result.empty:
+        raise ValueError("未找到任何券商的「專業機構投資人」月份金額列，請確認上傳的報表格式。")
+
+    # 僅取報表中已有實際交易數據的月份；如最新月份尚未更新（整欄為 0），
+    # 會自動往前找最近三個有資料的月份。
+    available_months = [col for col in month_cols if market_month_totals.get(col, 0) > 0]
+    selected_months = available_months[-3:]
+    if not selected_months:
+        raise ValueError("報表中的月份金額皆為 0，無法判斷最近三個有資料的月份。")
+
+    result = result.groupby(["券商代號", "券商"], as_index=False)[selected_months].sum()
+    result["近三個月金額"] = result[selected_months].sum(axis=1)
+    result = result.sort_values("近三個月金額", ascending=False).reset_index(drop=True)
+    result.insert(0, "排名", range(1, len(result) + 1))
+
+    period_label = "、".join(compact_text(col) for col in selected_months)
+    result["統計月份"] = period_label
+    result["統計口徑"] = "最近三個有資料月份合計（新臺幣元）"
+    result["來源工作表"] = selected_name
+
+    # 欄位順序便於下載核對：三個月份明細、近三個月合計及統計口徑。
+    return result[
+        ["排名", "券商代號", "券商", *selected_months, "近三個月金額",
+         "統計月份", "統計口徑", "來源工作表"]
+    ]
+
 # =====================================================================
 # 基金分類與排名比較邏輯
 # =====================================================================
@@ -505,7 +635,8 @@ def build_rank_comparison(current_snapshot, previous_snapshot):
     keys = ["投信", "券商"]
     current = current_snapshot.rename(columns={"名次": "本期名次", "交易金額": "本期交易金額"})
     previous = previous_snapshot.rename(columns={"名次": "前期名次", "交易金額": "前期交易金額"})
-    comparison = current.merge(previous, on=keys, how="outer")
+    # 僅比較前後期皆有資料的「投信 × 券商」組合。
+    comparison = current.merge(previous, on=keys, how="inner")
 
     for col in ["本期交易金額", "前期交易金額"]:
         comparison[col] = comparison[col].fillna(0)
@@ -534,6 +665,16 @@ def build_rank_comparison(current_snapshot, previous_snapshot):
 
 def format_money(value):
     return f"{value:,.0f}"
+
+
+def format_trillion(value):
+    """新臺幣元轉為兆元顯示。"""
+    return f"{value / 1_000_000_000_000:,.4f} 兆"
+
+
+def format_hundred_million(value):
+    """新臺幣元轉為億元顯示。"""
+    return f"{value / 100_000_000:,.2f}"
 
 
 def display_comparison_table(df, first_col):
@@ -613,7 +754,7 @@ st.markdown(
 # =====================================================================
 # 資料上傳區
 # =====================================================================
-with st.expander("📂 報表上傳中心｜更新本期、前期與基金成分股資料", expanded=(st.session_state.raw_data is None or st.session_state.previous_data is None)):
+with st.expander("📂 報表上傳中心｜排名、基金成分股與專業機構投資人統計", expanded=(st.session_state.raw_data is None or st.session_state.previous_data is None)):
     pcol1, pcol2 = st.columns(2)
     with pcol1:
         st.session_state.current_period = st.text_input("本期排名期間", value=st.session_state.current_period, key="period_current_input")
@@ -628,14 +769,16 @@ with st.expander("📂 報表上傳中心｜更新本期、前期與基金成分
     with up3:
         file_holdings = st.file_uploader("③ 基金成分股報表", type=["xls", "xlsx", "html"], key="upload_holdings")
 
-    up4, up5 = st.columns(2)
+    up4, up5, up6 = st.columns(3)
     with up4:
         file_scale = st.file_uploader("④ 基金規模報表（選傳）", type=["xls", "xlsx", "html"], key="upload_scale")
     with up5:
         file_manager = st.file_uploader("⑤ 基金基本資料／經理人（選傳）", type=["xls", "xlsx", "html"], key="upload_manager")
+    with up6:
+        file_professional = st.file_uploader("⑥ 外國買賣彙總統計表（複委託專業機構投資人）", type=["xlsx", "xls"], key="upload_professional_investor")
 
     if st.button("🚀 上傳並解析所有檔案", type="primary", use_container_width=True):
-        uploaded_any = any([file_current, file_previous, file_holdings, file_scale, file_manager])
+        uploaded_any = any([file_current, file_previous, file_holdings, file_scale, file_manager, file_professional])
         if not uploaded_any:
             st.warning("請至少選擇一份報表。")
         else:
@@ -647,6 +790,7 @@ with st.expander("📂 報表上傳中心｜更新本期、前期與基金成分
                 (file_holdings, process_holdings_data, "fund_holdings_data", HOLDINGS_FILE, "基金成分股"),
                 (file_scale, process_scale_data, "fund_scale_data", SCALE_FILE, "基金規模"),
                 (file_manager, process_manager_data, "fund_manager_data", MANAGER_FILE, "經理人資料"),
+                (file_professional, process_professional_investor_data, "professional_investor_data", PRO_INVESTOR_FILE, "專業機構投資人統計"),
             ]
             progress = st.progress(0, text="準備解析檔案…")
             active_jobs = [job for job in jobs if job[0] is not None]
@@ -670,7 +814,7 @@ with st.expander("📂 報表上傳中心｜更新本期、前期與基金成分
             if success_messages and not error_messages:
                 st.rerun()
 
-    st.caption("支援投信公會常見的 HTML 格式 XLS，也支援真正的 XLS/XLSX。成分股報表會依基金名稱拆分持股。")
+    st.caption("支援公會 HTML 格式 XLS 及真正的 XLS/XLSX。專業機構投資人 TOP 10 會依報表中最近三個有資料的月份合計排序；尚未更新、整欄為 0 的月份會自動略過。")
 
 st.caption(f"目前期間設定：本期 {st.session_state.current_period}　｜　前期 {st.session_state.previous_period}")
 
@@ -680,6 +824,7 @@ st.caption(f"目前期間設定：本期 {st.session_state.current_period}　｜
 current_df = st.session_state.raw_data
 previous_df = st.session_state.previous_data
 holdings_df = st.session_state.fund_holdings_data
+professional_investor_df = st.session_state.professional_investor_data
 scale_df = st.session_state.fund_scale_data
 manager_df = st.session_state.fund_manager_data
 mapping_df = load_mapping()
@@ -728,69 +873,87 @@ with tab_overview:
     elif current_sub_data.empty:
         st.warning("目前分類為複委託的基金尚無交易紀錄。請先至左側基金分類管理確認勾選設定。")
     else:
-        improved_count = int((comparison_df["名次變化數字"] > 0).sum()) if has_previous else 0
-        declined_count = int((comparison_df["名次變化數字"] < 0).sum()) if has_previous else 0
-        unchanged_count = int((comparison_df["名次變化數字"] == 0).sum()) if has_previous else 0
         total_volume = current_sub_data["交易金額"].sum()
         active_amcs = current_sub_data["投信"].nunique()
         active_brokers = current_sub_data["券商"].nunique()
+        matched_count = len(comparison_df) if has_previous else 0
+        improved_count = int((comparison_df["名次變化數字"] > 0).sum()) if has_previous and not comparison_df.empty else 0
+        declined_count = int((comparison_df["名次變化數字"] < 0).sum()) if has_previous and not comparison_df.empty else 0
 
         k1, k2, k3, k4 = st.columns(4)
-        k1.metric("本期複委託交易金額", format_money(total_volume), help="僅統計已勾選為複委託的基金")
+        k1.metric("本期複委託交易金額", format_trillion(total_volume), help="僅統計已勾選為複委託的基金；單位為新臺幣兆元。")
         k2.metric("涵蓋投信", f"{active_amcs} 家")
         k3.metric("參與券商", f"{active_brokers} 家")
         if has_previous:
-            k4.metric("排名上升組合", f"{improved_count} 組", delta=f"下降 {declined_count} 組", delta_color="normal")
+            k4.metric("前後期皆有資料", f"{matched_count:,} 組", delta=f"上升 {improved_count}／下降 {declined_count}", delta_color="normal")
         else:
-            k4.metric("前期比較", "尚未上傳", help="上傳前期排名報表後即可顯示升降名次")
+            k4.metric("前期比較", "尚未上傳")
 
         if not has_previous:
-            st.info("目前只載入本期資料。上傳前期排名報表後，即可比較各投信內券商的排名升降、新進與未上榜情形。")
-
-        view_col, target_col = st.columns([1, 2])
-        with view_col:
-            view_mode = st.radio(
-                "分析視角",
-                ["券商視角｜查看單一券商在各投信的排名", "投信視角｜查看單一投信的券商排名"],
-                horizontal=False,
-                key="rank_view_mode",
-            )
-
-        if "券商視角" in view_mode:
-            broker_options = sorted(comparison_df["券商"].dropna().astype(str).unique())
-            default_broker_idx = broker_options.index("元大證券") if "元大證券" in broker_options else 0
-            with target_col:
-                target_broker = st.selectbox("選擇券商", broker_options, index=default_broker_idx, key="target_broker")
-            selected_compare = comparison_df[comparison_df["券商"] == target_broker].copy()
-            table_view = display_comparison_table(selected_compare, "投信")
-            st.markdown(f"#### {target_broker}｜各投信排名變化")
-            st.caption("名次數字越小代表排名越前；↑ 代表名次進步，↓ 代表名次退步。")
-            st.dataframe(table_view, use_container_width=True, hide_index=True)
-            chart_df = selected_compare.dropna(subset=["前期名次", "本期名次"]).copy()
-            if not chart_df.empty:
-                chart_df = chart_df.set_index("投信")[["前期名次", "本期名次"]]
-                st.markdown("##### 名次走勢（僅顯示前後期皆有資料的投信）")
-                st.line_chart(chart_df, height=260)
+            st.info("目前尚未載入前期排名報表。跨期比較僅會列出前後期皆有資料的券商組合。")
+        elif comparison_df.empty:
+            st.warning("前期與本期沒有可相互比較的投信／券商組合，請確認兩份排名報表與基金分類設定。")
         else:
-            amc_options = sorted(comparison_df["投信"].dropna().astype(str).unique())
-            with target_col:
-                target_amc = st.selectbox("選擇投信", amc_options, key="target_amc")
-            selected_compare = comparison_df[comparison_df["投信"] == target_amc].copy()
-            table_view = display_comparison_table(selected_compare, "券商")
-            st.markdown(f"#### {target_amc}｜券商排名變化")
-            st.caption("本期未上榜的券商也會保留在表中，方便辨識退出或交易量歸零的情況。")
-            st.dataframe(table_view, use_container_width=True, hide_index=True)
-            chart_df = selected_compare.dropna(subset=["前期名次", "本期名次"]).copy()
-            if not chart_df.empty:
-                chart_df = chart_df.set_index("券商")[["前期名次", "本期名次"]]
-                st.markdown("##### 名次走勢（僅顯示前後期皆有資料的券商）")
-                st.line_chart(chart_df, height=260)
+            view_col, target_col = st.columns([1, 2])
+            with view_col:
+                view_mode = st.radio(
+                    "分析視角",
+                    ["券商視角｜查看單一券商在各投信的排名", "投信視角｜查看單一投信的券商排名"],
+                    horizontal=False,
+                    key="rank_view_mode",
+                )
 
-        st.divider()
-        st.markdown("##### 本期交易量概況")
-        top_brokers = current_snapshot.groupby("券商", as_index=False)["交易金額"].sum().sort_values("交易金額", ascending=False).head(10)
-        if not top_brokers.empty:
-            st.bar_chart(top_brokers.set_index("券商"), height=300)
+            if "券商視角" in view_mode:
+                broker_options = sorted(comparison_df["券商"].dropna().astype(str).unique())
+                default_broker_idx = broker_options.index("元大證券") if "元大證券" in broker_options else 0
+                with target_col:
+                    target_broker = st.selectbox("選擇券商", broker_options, index=default_broker_idx, key="target_broker")
+                selected_compare = comparison_df[comparison_df["券商"] == target_broker].copy()
+                table_view = display_comparison_table(selected_compare, "投信")
+                st.markdown(f"#### {target_broker}｜各投信排名比較")
+                st.caption("僅顯示前期與本期都有交易資料的投信／券商組合；本頁不顯示名次走勢圖。")
+                st.dataframe(table_view, use_container_width=True, hide_index=True)
+            else:
+                amc_options = sorted(comparison_df["投信"].dropna().astype(str).unique())
+                with target_col:
+                    target_amc = st.selectbox("選擇投信", amc_options, key="target_amc")
+                selected_compare = comparison_df[comparison_df["投信"] == target_amc].copy()
+                table_view = display_comparison_table(selected_compare, "券商")
+                st.markdown(f"#### {target_amc}｜券商排名比較")
+                st.caption("僅顯示前期與本期皆有資料的券商；新進或本期無資料的券商不列入比較。")
+                st.dataframe(table_view, use_container_width=True, hide_index=True)
+
+    st.divider()
+    st.markdown("##### 本期交易量概況｜複委託專業機構投資人近三個月 TOP 10")
+    if professional_investor_df is None or professional_investor_df.empty:
+        st.info("尚未上傳外國買賣彙總統計表。請於上方上傳 Excel，系統會依「複委託」工作表中最近三個有資料的月份，計算專業機構投資人金額 TOP 10。")
+    elif "近三個月金額" not in professional_investor_df.columns:
+        st.warning("目前載入的是舊版年度累計快取，無法還原逐月金額。請重新上傳外國買賣彙總統計表，系統才可計算最近三個月排名。")
+    else:
+        top10_pro = professional_investor_df.sort_values("近三個月金額", ascending=False).head(10).copy()
+        top10_chart = top10_pro[["券商", "近三個月金額"]].copy()
+        top10_chart["專業機構投資人金額（億元）"] = top10_chart["近三個月金額"] / 100_000_000
+        period_label = str(professional_investor_df["統計月份"].iloc[0])
+        st.caption(
+            f"資料來源：上傳報表的「複委託」工作表；統計月份：{period_label}；"
+            "依三個月份合計金額排序，單位為新臺幣億元。"
+        )
+        chart_col, table_col = st.columns([1.05, 1.2])
+        with chart_col:
+            st.markdown("**券商近三個月金額比較**")
+            st.bar_chart(top10_chart.set_index("券商")[["專業機構投資人金額（億元）"]], height=360)
+        with table_col:
+            st.markdown("**專業機構投資人近三個月 TOP 10**")
+            top10_show = top10_pro[["排名", "券商代號", "券商", "近三個月金額"]].copy()
+            top10_show["近三個月金額（億元）"] = top10_show.pop("近三個月金額").apply(format_hundred_million)
+            st.dataframe(top10_show, use_container_width=True, hide_index=True, height=360)
+
+        st.download_button(
+            "📥 下載專業機構投資人近三個月完整排名",
+            data=professional_investor_df.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig"),
+            file_name="professional_investor_last_3_months_ranking.csv",
+            mime="text/csv",
+        )
 
 with tab_fund:
     st.markdown("<div class='section-kicker'>FUND LOOK-THROUGH</div>", unsafe_allow_html=True)
@@ -881,6 +1044,7 @@ with tab_data:
         ("本期排名", current_df, CURRENT_FILE),
         ("前期排名", previous_df, PREVIOUS_FILE),
         ("基金成分股", holdings_df, HOLDINGS_FILE),
+        ("專業機構投資人統計", professional_investor_df, PRO_INVESTOR_FILE),
         ("基金規模", scale_df, SCALE_FILE),
         ("經理人資料", manager_df, MANAGER_FILE),
     ]
@@ -900,6 +1064,7 @@ with tab_data:
         ("本期排名", current_df, "latest_report.csv"),
         ("前期排名", previous_df, "previous_report.csv"),
         ("基金成分股", holdings_df, "holdings_report.csv"),
+        ("專業機構投資人統計", professional_investor_df, "professional_investor_report.csv"),
         ("基金規模", scale_df, "scale_report.csv"),
         ("經理人資料", manager_df, "manager_report.csv"),
         ("基金分類", mapping_df, "funds_mapping.csv"),
