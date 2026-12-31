@@ -408,58 +408,93 @@ def process_manager_data(file_bytes):
 
 @st.cache_data(show_spinner=False)
 def process_holdings_data(file_bytes):
-    """解析基金成分股；支援基金名稱以 rowspan 合併儲存格的公會匯出格式。"""
+    """解析基金成分股，補齊合併儲存格的基金名稱，並完整保留投信與基金索引。"""
     tables = read_report_tables(file_bytes)
     if not tables:
         raise ValueError("成分股檔案中找不到資料表。")
-    raw = tables[0].copy()
-    df = table_with_header(raw, HOLDING_COLUMNS, ["基金名稱", "名次", "標的名稱"])
 
-    # 使用正規化欄名對應成分股檔欄位。
-    column_map = {}
-    for col in df.columns:
-        key = compact_text(col)
-        if "基金名稱" in key:
-            column_map[col] = "基金名稱"
-        elif key == "名次":
-            column_map[col] = "名次"
-        elif "標的種類" in key:
-            column_map[col] = "標的種類"
-        elif "標的代號" in key or "BloombergIsinCode" in key:
-            column_map[col] = "標的代號"
-        elif "標的名稱" in key:
-            column_map[col] = "標的名稱"
-        elif key == "金額":
-            column_map[col] = "金額"
-        elif "擔保機構" in key:
-            column_map[col] = "擔保機構"
-        elif "次順位債券" in key:
-            column_map[col] = "次順位債券"
-        elif "受益權單位數" in key:
-            column_map[col] = "受益權單位數"
-        elif "占基金淨資產價值" in key or ("比例" in key and "基金" in key):
-            column_map[col] = "占基金淨資產價值之比例(%)"
-    df = df.rename(columns=column_map)
+    parsed_tables = []
+    for raw in tables:
+        if raw is None or raw.empty:
+            continue
+        try:
+            candidate = table_with_header(raw, HOLDING_COLUMNS, ["基金名稱", "名次", "標的名稱"])
+        except Exception:
+            continue
 
-    # 常見報表欄名小差異的備援處理（依欄位位置）。
-    for idx, canonical in enumerate(HOLDING_COLUMNS):
-        if canonical not in df.columns and idx < len(df.columns):
-            df = df.rename(columns={df.columns[idx]: canonical})
-    for col in HOLDING_COLUMNS:
-        if col not in df.columns:
-            df[col] = ""
-    df = df[HOLDING_COLUMNS].copy()
+        # 正規化欄名，兼容公會報表不同版本的空白與英文欄名。
+        column_map = {}
+        for col in candidate.columns:
+            key = compact_text(col)
+            if "基金名稱" in key:
+                column_map[col] = "基金名稱"
+            elif key == "名次":
+                column_map[col] = "名次"
+            elif "標的種類" in key:
+                column_map[col] = "標的種類"
+            elif "標的代號" in key or "BloombergIsinCode" in key:
+                column_map[col] = "標的代號"
+            elif "標的名稱" in key:
+                column_map[col] = "標的名稱"
+            elif key == "金額":
+                column_map[col] = "金額"
+            elif "擔保機構" in key:
+                column_map[col] = "擔保機構"
+            elif "次順位債券" in key:
+                column_map[col] = "次順位債券"
+            elif "受益權單位數" in key:
+                column_map[col] = "受益權單位數"
+            elif "占基金淨資產價值" in key or ("比例" in key and "基金" in key):
+                column_map[col] = "占基金淨資產價值之比例(%)"
+        candidate = candidate.rename(columns=column_map)
 
-    df["基金名稱"] = df["基金名稱"].apply(clean_text)
-    df["標的名稱"] = df["標的名稱"].apply(clean_text)
-    df = df[(df["基金名稱"] != "") & (~df["基金名稱"].str.contains("合計|總計", na=False))]
-    df["主基金名稱"] = df["基金名稱"].apply(get_main_fund_name)
-    df["名次"] = pd.to_numeric(df["名次"], errors="coerce")
-    df["金額"] = to_number(df["金額"])
-    df["占基金淨資產價值之比例(%)"] = to_number(df["占基金淨資產價值之比例(%)"])
-    df = df[df["標的名稱"] != ""].copy()
-    df = df.sort_values(["主基金名稱", "名次"], na_position="last")
-    return df.reset_index(drop=True)
+        # 欄名偵測成功但仍有未命名欄位時，才使用欄位位置作為備援。
+        for idx, canonical in enumerate(HOLDING_COLUMNS):
+            if canonical not in candidate.columns and idx < len(candidate.columns):
+                candidate = candidate.rename(columns={candidate.columns[idx]: canonical})
+        if "基金名稱" not in candidate.columns or "標的名稱" not in candidate.columns:
+            continue
+
+        for col in HOLDING_COLUMNS:
+            if col not in candidate.columns:
+                candidate[col] = ""
+        candidate = candidate[HOLDING_COLUMNS].copy()
+
+        # 關鍵修正：遇到合併儲存格／跨列基金名稱空白時向下補齊。
+        # 「合計／總計」列會保留其標記，避免補成前一檔基金的名稱。
+        fund_names = candidate["基金名稱"].apply(clean_text)
+        candidate["基金名稱"] = fund_names.replace("", pd.NA).ffill().fillna("")
+
+        candidate["基金名稱"] = candidate["基金名稱"].apply(clean_text)
+        candidate["標的名稱"] = candidate["標的名稱"].apply(clean_text)
+        candidate = candidate[
+            (candidate["基金名稱"] != "")
+            & (~candidate["基金名稱"].str.contains(r"合計|總計", na=False))
+            & (candidate["標的名稱"] != "")
+            & (~candidate["標的名稱"].str.contains(r"合計|總計", na=False))
+        ].copy()
+        if candidate.empty:
+            continue
+
+        # 保留原始基金名作為別名搜尋依據；主基金名稱則用於整合不同級別。
+        candidate["基金原始名稱"] = candidate["基金名稱"]
+        candidate["主基金名稱"] = candidate["基金原始名稱"].apply(get_main_fund_name)
+        candidate["投信"] = candidate["基金原始名稱"].apply(extract_amc_name)
+        candidate["名次"] = pd.to_numeric(candidate["名次"], errors="coerce")
+        candidate["金額"] = to_number(candidate["金額"])
+        candidate["占基金淨資產價值之比例(%)"] = to_number(candidate["占基金淨資產價值之比例(%)"])
+        parsed_tables.append(candidate)
+
+    if not parsed_tables:
+        raise ValueError("無法辨識成分股報表欄位，請確認檔案包含基金名稱、名次及標的名稱。")
+
+    result = pd.concat(parsed_tables, ignore_index=True)
+    result = result.drop_duplicates(
+        subset=["投信", "基金原始名稱", "名次", "標的代號", "標的名稱", "金額"],
+        keep="first",
+    )
+    result = result.sort_values(["投信", "主基金名稱", "名次"], na_position="last")
+    return result.reset_index(drop=True)
 
 
 @st.cache_data(show_spinner=False)
@@ -833,6 +868,20 @@ scale_df = st.session_state.fund_scale_data
 manager_df = st.session_state.fund_manager_data
 mapping_df = load_mapping()
 
+# 舊版快取相容：為既有 holdings_report.csv 補上投信、主基金與原始基金名稱欄位。
+# 重新上傳最新成分股報表後，會以新版解析器重建完整資料。
+if isinstance(holdings_df, pd.DataFrame) and not holdings_df.empty:
+    if "基金名稱" not in holdings_df.columns and "基金原始名稱" in holdings_df.columns:
+        holdings_df["基金名稱"] = holdings_df["基金原始名稱"]
+    if "基金原始名稱" not in holdings_df.columns and "基金名稱" in holdings_df.columns:
+        holdings_df["基金原始名稱"] = holdings_df["基金名稱"].map(clean_text)
+    if "主基金名稱" not in holdings_df.columns and "基金原始名稱" in holdings_df.columns:
+        holdings_df["主基金名稱"] = holdings_df["基金原始名稱"].apply(get_main_fund_name)
+    if "投信" not in holdings_df.columns and "基金原始名稱" in holdings_df.columns:
+        holdings_df["投信"] = holdings_df["基金原始名稱"].apply(extract_amc_name)
+    if "投信" in holdings_df.columns:
+        holdings_df["投信"] = holdings_df["投信"].fillna("").astype(str)
+
 # 找出尚未分類的基金；不阻擋既有資料分析，只提醒管理員補設定。
 all_rank_funds = set()
 for source_df in [current_df, previous_df]:
@@ -1026,42 +1075,93 @@ with tab_fund:
     st.markdown("##### 🔎 基金成分股查詢")
     if holdings_df is None or holdings_df.empty:
         st.info("尚未上傳基金成分股報表。請在頁面上方的「報表上傳中心」上傳公會成分股 XLS/XLSX。")
+    elif not {"投信", "主基金名稱", "基金原始名稱"}.issubset(holdings_df.columns):
+        st.warning("目前成分股快取缺少基金索引欄位，請重新上傳原始成分股報表，以完整建立投信與基金清單。")
     else:
-        holdings_funds = sorted(holdings_df["主基金名稱"].dropna().astype(str).unique())
-        selected_fund = st.selectbox("選擇要穿透的基金", holdings_funds, key="holdings_fund_select")
-        one_fund = holdings_df[holdings_df["主基金名稱"] == selected_fund].copy()
-        one_fund = one_fund.sort_values("名次", na_position="last")
-
-        holding_count = len(one_fund)
-        total_holding_amount = one_fund["金額"].sum()
-        total_weight = one_fund["占基金淨資產價值之比例(%)"].sum()
-        top_holding = one_fund.iloc[0]["標的名稱"] if not one_fund.empty else "—"
-        h1, h2, h3, h4 = st.columns(4)
-        h1.metric("持有標的數", f"{holding_count} 檔")
-        h2.metric("揭露持股金額", format_money(total_holding_amount))
-        h3.metric("揭露持股比重", f"{total_weight:.2f}%")
-        h4.metric("最大持股", top_holding)
-
-        chart_col, holdings_col = st.columns([1, 1.35])
-        with chart_col:
-            st.markdown("##### 前十大持股比重")
-            top10 = one_fund.sort_values("占基金淨資產價值之比例(%)", ascending=False).head(10)
-            if not top10.empty:
-                st.bar_chart(top10.set_index("標的名稱")[["占基金淨資產價值之比例(%)"]], height=340)
-        with holdings_col:
-            st.markdown("##### 持股明細")
-            visible_cols = ["名次", "標的種類", "標的代號", "標的名稱", "金額", "占基金淨資產價值之比例(%)"]
-            visible = one_fund[visible_cols].copy()
-            visible["金額"] = visible["金額"].apply(format_money)
-            visible["占基金淨資產價值之比例(%)"] = visible["占基金淨資產價值之比例(%)"].map(lambda x: f"{x:.2f}%")
-            st.dataframe(visible, use_container_width=True, hide_index=True, height=410)
-
-        st.download_button(
-            "📥 下載此基金成分股明細",
-            data=one_fund.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig"),
-            file_name=f"{selected_fund}_成分股.csv",
-            mime="text/csv",
+        # 第一層依投信篩選；基金清單直接取自成分股報表，不受複委託分類限制。
+        holdings_amcs = sorted(
+            holdings_df.loc[holdings_df["投信"].astype(str).str.strip() != "", "投信"]
+            .dropna().astype(str).unique().tolist()
         )
+        if not holdings_amcs:
+            st.warning("成分股報表中沒有辨識到投信名稱，請重新上傳原始檔案。")
+        else:
+            selected_amc = st.selectbox("① 選擇投信", holdings_amcs, key="holdings_amc_select")
+            amc_holdings = holdings_df[holdings_df["投信"] == selected_amc].copy()
+
+            # 建立基金名稱索引：同一主基金若有不同級別／原始名稱，仍可透過別名搜尋到。
+            fund_index = (
+                amc_holdings.groupby("主基金名稱", as_index=False)
+                .agg(
+                    原始基金名稱=("基金原始名稱", lambda values: "、".join(sorted(set(v for v in values.astype(str) if v)))),
+                    持股筆數=("標的名稱", "count"),
+                )
+            )
+            search_word = st.text_input(
+                "搜尋基金名稱（可輸入完整名稱或部分關鍵字）",
+                placeholder="例如：全球、科技、債券…",
+                key=f"holdings_fund_search_{selected_amc}",
+            ).strip()
+            if search_word:
+                search_mask = (
+                    fund_index["主基金名稱"].str.contains(re.escape(search_word), case=False, na=False)
+                    | fund_index["原始基金名稱"].str.contains(re.escape(search_word), case=False, na=False)
+                )
+                filtered_fund_index = fund_index[search_mask].copy()
+            else:
+                filtered_fund_index = fund_index.copy()
+
+            st.caption(
+                f"{selected_amc}：共 {len(fund_index):,} 檔基金、{len(amc_holdings):,} 筆持股資料；"
+                f"目前符合搜尋條件 {len(filtered_fund_index):,} 檔。基金清單來自成分股原始報表，不限於複委託基金。"
+            )
+            if filtered_fund_index.empty:
+                st.warning("找不到符合關鍵字的基金，請調整搜尋內容或清空搜尋欄位。")
+            else:
+                fund_options = filtered_fund_index["主基金名稱"].tolist()
+                selected_fund = st.selectbox(
+                    "② 選擇基金",
+                    fund_options,
+                    key=f"holdings_fund_select_{selected_amc}",
+                )
+                one_fund = amc_holdings[amc_holdings["主基金名稱"] == selected_fund].copy()
+                one_fund = one_fund.sort_values("名次", na_position="last")
+
+                holding_count = len(one_fund)
+                total_holding_amount = one_fund["金額"].sum()
+                total_weight = one_fund["占基金淨資產價值之比例(%)"].sum()
+                top_holding = one_fund.iloc[0]["標的名稱"] if not one_fund.empty else "—"
+                h1, h2, h3, h4 = st.columns(4)
+                h1.metric("持有標的數", f"{holding_count} 檔")
+                h2.metric("揭露持股金額", format_money(total_holding_amount))
+                h3.metric("揭露持股比重", f"{total_weight:.2f}%")
+                h4.metric("最大持股", top_holding)
+
+                aliases = sorted(one_fund["基金原始名稱"].dropna().astype(str).unique().tolist())
+                if aliases and (len(aliases) > 1 or aliases[0] != selected_fund):
+                    st.caption("報表原始基金名稱／級別：" + "；".join(aliases))
+
+                chart_col, holdings_col = st.columns([1, 1.35])
+                with chart_col:
+                    st.markdown("##### 前十大持股比重")
+                    top10 = one_fund.sort_values("占基金淨資產價值之比例(%)", ascending=False).head(10)
+                    if not top10.empty:
+                        st.bar_chart(top10.set_index("標的名稱")[["占基金淨資產價值之比例(%)"]], height=340)
+                with holdings_col:
+                    st.markdown("##### 持股明細")
+                    visible_cols = ["名次", "標的種類", "標的代號", "標的名稱", "金額", "占基金淨資產價值之比例(%)"]
+                    visible = one_fund[visible_cols].copy()
+                    visible["金額"] = visible["金額"].apply(format_money)
+                    visible["占基金淨資產價值之比例(%)"] = visible["占基金淨資產價值之比例(%)"].map(lambda x: f"{x:.2f}%")
+                    st.dataframe(visible, use_container_width=True, hide_index=True, height=410)
+
+                st.download_button(
+                    "📥 下載此基金成分股明細",
+                    data=one_fund.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig"),
+                    file_name=f"{selected_amc}_{selected_fund}_成分股.csv",
+                    mime="text/csv",
+                )
+
 
 with tab_data:
     st.markdown("<div class='section-kicker'>DATA CONTROL CENTER</div>", unsafe_allow_html=True)
