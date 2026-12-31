@@ -25,7 +25,7 @@ MANAGER_FILE = BASE_DIR / "manager_report.csv"
 HOLDINGS_FILE = BASE_DIR / "holdings_report.csv"
 PRO_INVESTOR_FILE = BASE_DIR / "professional_investor_report.csv"
 
-DEFAULT_CURRENT_PERIOD = "2026/1月-10月"
+DEFAULT_CURRENT_PERIOD = "2026/1月-11月"
 # 建議部署到 Streamlit Cloud 時，將 ADMIN_PASSWORD 設定在 Secrets，避免密碼寫在程式碼內。
 try:
     ADMIN_PASSWORD = st.secrets["ADMIN_PASSWORD"]
